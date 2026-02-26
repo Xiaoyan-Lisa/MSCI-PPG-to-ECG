@@ -9,11 +9,9 @@ from torch.utils.tensorboard import SummaryWriter
 from torchvision.transforms import Compose, Normalize
 from tqdm import tqdm
 import matplotlib.pyplot as plt
-# from AE_ppg2ecg_v3 import *
 from vit_model import *
 import torch.nn as nn
 from utils import setup_seed
-#from MTL_align import AlignedMTLBalancer, AlignedMTLUBBalancer
 from signal_image import *
 from metrics import *
 from torch.utils.data import Dataset, DataLoader
@@ -192,8 +190,6 @@ if __name__ == '__main__':
    
     
     train_transform = Compose([
-         # RandomHorizontalFlip(),  # 50% chance of horizontal flip
-         # RandomRotation(10),  # Rotate the image by up to 10 degrees
          Normalize(mean=[0.0, 0.0, 0.0, 0.0], std=[1.0, 1.0, 1.0, 1.0]) 
          ])
     test_transform = Compose([

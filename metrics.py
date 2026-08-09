@@ -19,33 +19,201 @@ def rpeak_detection(ecg_data, sampling_rate=125.):
     return rpeaks
 
 def detect_t_p_peaks(ecg_signal, r_peaks, fs=125):
-    t_peaks = []
-    p_peaks = []
-    if len(r_peaks) > 1:
-        for r_peak in r_peaks:
-            # Step 2: T-Peak Detection
-            t_start = r_peak + int(0.05 * fs)  # 50 ms after R-peak
-            t_end = r_peak + int(0.5 * fs)     # 500 ms after R-peak
-            t_region = ecg_signal[t_start:t_end]
-            if len(t_region)>0:
-                t_peak = t_start + np.argmax(t_region)
-                t_peaks.append(t_peak)
-        
-            # Step 3: P-Peak Detection with start boundary check
-            p_start = max(0, r_peak - int(0.3 * fs))  # Adjusted to start at 300 ms before R-peak
-            p_end = r_peak - int(0.05 * fs)           # 50 ms before R-peak
-    
-            # Check if the p_start is too close to the start of the signal
-            if p_start < 0:
-                # If there's not enough space, start at the beginning of the signal
-                p_start = 0
-    
-            # Extract the P-wave region and find the P-peak
-            if p_end > 0 and p_end > p_start:  # Ensure valid region
-                p_region = ecg_signal[p_start:p_end]
-                p_peak = p_start + np.argmax(p_region)
-                p_peaks.append(p_peak)
+    """
+    Detect one T-wave and one P-wave candidate for every detected R peak.
+
+    Nominal windows remain consistent with the original evaluation:
+      P: R-300 ms to R-50 ms
+      T: R+50 ms to R+500 ms
+
+    Updated simple physiological constraints:
+      - Q/S-related points are local minima within 100 ms before/after R.
+      - For noninitial beats, the P search preferentially starts after the
+        midpoint between the previous and current R peaks.
+      - The P search preferentially ends before the corresponding Q point.
+      - Within the final P-search interval, the highest-amplitude local maximum
+        is selected. If no local maximum exists, argmax is used as fallback.
+      - The T search preferentially starts after S and, for nonterminal beats,
+        ends before the midpoint between the current and next R peaks.
+
+    If a constraint would eliminate the search interval, constraints are
+    progressively relaxed before reverting to the original R-relative window.
+    Recording-boundary fallbacks ensure one finite P and T candidate per
+    detected R peak; no NaN fiducial values are returned.
+    """
+    ecg_signal = np.asarray(ecg_signal, dtype=np.float64).reshape(-1)
+    r_peaks = np.asarray(r_peaks, dtype=np.int64).reshape(-1)
+
+    n = len(ecg_signal)
+
+    if len(r_peaks) == 0:
+        return (
+            np.asarray([], dtype=np.int64),
+            np.asarray([], dtype=np.int64),
+        )
+
+    if n == 0:
+        raise ValueError("ECG signal is empty but R peaks were provided.")
+
+    def _argmax_index(signal, start, end, fallback):
+        start = max(0, min(int(start), len(signal)))
+        end = max(0, min(int(end), len(signal)))
+
+        if end > start:
+            return start + int(np.argmax(signal[start:end]))
+
+        return int(np.clip(fallback, 0, len(signal) - 1))
+
+    def _highest_local_maximum(signal, start, end):
+        """
+        Return the highest-amplitude local maximum in signal[start:end].
+        Return None if there are fewer than three samples or no local maximum.
+        """
+        start = max(0, min(int(start), len(signal)))
+        end = max(0, min(int(end), len(signal)))
+
+        if end - start < 3:
+            return None
+
+        region = np.asarray(signal[start:end], dtype=np.float64)
+
+        candidates = np.where(
+            (region[1:-1] > region[:-2]) &
+            (region[1:-1] >= region[2:])
+        )[0] + 1
+
+        if len(candidates) == 0:
+            return None
+
+        candidate_values = region[candidates]
+        best = candidates[int(np.argmax(candidate_values))]
+        return int(start + best)
+
+    # Q/S-related points used for the P/T ordering constraints.
+    search_window = int(0.1 * fs)
+    q_points = np.empty(len(r_peaks), dtype=np.int64)
+    s_points = np.empty(len(r_peaks), dtype=np.int64)
+
+    for i, r_peak in enumerate(r_peaks):
+        r = int(np.clip(r_peak, 0, n - 1))
+
+        q_start = max(0, r - search_window)
+        q_end = r
+        if q_end > q_start:
+            q_points[i] = q_start + int(
+                np.argmin(ecg_signal[q_start:q_end])
+            )
+        else:
+            q_points[i] = max(0, r - 1)
+
+        s_start = r
+        s_end = min(n, r + search_window)
+        if s_end > s_start:
+            s_points[i] = s_start + int(
+                np.argmin(ecg_signal[s_start:s_end])
+            )
+        else:
+            s_points[i] = r
+
+    # P-wave candidates:
+    # RR midpoint + P<Q + highest-amplitude local maximum.
+    p_peaks = np.empty(len(r_peaks), dtype=np.int64)
+
+    for i, r_peak in enumerate(r_peaks):
+        r = int(np.clip(r_peak, 0, n - 1))
+
+        nominal_start = max(0, r - int(0.3 * fs))
+        nominal_end = max(0, r - int(0.05 * fs))
+
+        midpoint_start = nominal_start
+        if i > 0:
+            rr_midpoint = int(
+                round((int(r_peaks[i - 1]) + r) / 2.0)
+            )
+            if rr_midpoint < nominal_end:
+                midpoint_start = max(midpoint_start, rr_midpoint)
+
+        q_end = min(nominal_end, int(q_points[i]))
+
+        if q_end > midpoint_start:
+            p_start, p_end = midpoint_start, q_end
+        elif nominal_end > midpoint_start:
+            p_start, p_end = midpoint_start, nominal_end
+        elif q_end > nominal_start:
+            p_start, p_end = nominal_start, q_end
+        elif nominal_end > nominal_start:
+            p_start, p_end = nominal_start, nominal_end
+        elif r > 0:
+            p_start, p_end = 0, r
+        else:
+            p_start, p_end = 0, min(1, n)
+
+        p_local = _highest_local_maximum(
+            ecg_signal, p_start, p_end
+        )
+
+        if p_local is not None:
+            p_peaks[i] = p_local
+        else:
+            fallback = max(0, min(r - 1, n - 1))
+            p_peaks[i] = _argmax_index(
+                ecg_signal, p_start, p_end, fallback
+            )
+
+    # T-wave candidates:
+    # T>S + current/next RR-midpoint upper boundary.
+    t_peaks = np.empty(len(r_peaks), dtype=np.int64)
+
+    for i, r_peak in enumerate(r_peaks):
+        r = int(np.clip(r_peak, 0, n - 1))
+
+        nominal_start = min(n, r + int(0.05 * fs))
+        nominal_end = min(n, r + int(0.5 * fs))
+
+        s_start = nominal_start
+        after_s = int(s_points[i]) + 1
+        if after_s < nominal_end:
+            s_start = max(s_start, after_s)
+
+        midpoint_end = nominal_end
+        if i + 1 < len(r_peaks):
+            rr_midpoint = int(
+                round((r + int(r_peaks[i + 1])) / 2.0)
+            )
+            if rr_midpoint > nominal_start:
+                midpoint_end = min(midpoint_end, rr_midpoint)
+
+        if midpoint_end > s_start:
+            t_start, t_end = s_start, midpoint_end
+        elif midpoint_end > nominal_start:
+            t_start, t_end = nominal_start, midpoint_end
+        elif nominal_end > s_start:
+            t_start, t_end = s_start, nominal_end
+        elif nominal_end > nominal_start:
+            t_start, t_end = nominal_start, nominal_end
+        elif r + 1 < n:
+            t_start, t_end = r + 1, n
+        else:
+            t_start, t_end = n - 1, n
+
+        fallback = min(n - 1, max(0, r))
+        t_peaks[i] = _argmax_index(
+            ecg_signal, t_start, t_end, fallback
+        )
+
+    if len(p_peaks) != len(r_peaks) or len(t_peaks) != len(r_peaks):
+        raise RuntimeError(
+            "P/T candidate counts do not match the R-peak count."
+        )
+
+    if (
+        not np.all(np.isfinite(p_peaks))
+        or not np.all(np.isfinite(t_peaks))
+    ):
+        raise RuntimeError("Non-finite P/T fiducial value detected.")
+
     return t_peaks, p_peaks
+
 
 
 def cal_mean_std(origin_peaks, recon_peaks):
